@@ -964,6 +964,13 @@ async function renderSettings() {
         <label class="btn">読み込み<input type="file" accept="application/json,.json" id="import" hidden></label>
       </div>
     </section>
+    <section class="card" id="install-section">
+      <h3>📲 アプリとして使う</h3>
+      ${isStandalone()
+        ? '<p class="small">アプリとして開いています。</p>'
+        : `<p class="small">今はブラウザのタブで開いています。ホーム画面のアイコンから開くたびに<b>新しいタブが増える</b>ときは、「ホーム画面に追加」ではなく<b>アプリとしてインストール</b>してください。インストールすると、タブではなく専用の画面で開きます。</p>
+          ${installPrompt ? '<button type="button" class="btn primary" id="install-app">アプリとしてインストール</button>' : '<p class="small muted">Chrome の場合：右上の「︙」メニュー →「アプリをインストール」（「ホーム画面に追加」ではありません）。前に追加したホーム画面のアイコンは長押しして削除してください。</p>'}`}
+    </section>
     <section class="card" id="sync-section"></section>
     <section class="card">
       <h3>このアプリについて</h3>
@@ -983,6 +990,18 @@ async function renderSettings() {
     </section>`;
 
   renderSyncSection(document.getElementById('sync-section'), { esc, toast });
+  document.getElementById('install-app')?.addEventListener('click', async () => {
+    if (!installPrompt) return;
+    installPrompt.prompt();
+    try {
+      const { outcome } = await installPrompt.userChoice;
+      if (outcome === 'accepted') toast('インストールしました。ホーム画面の新しいアイコンから開いてください', 5000);
+    } catch {
+      /* noop */
+    }
+    installPrompt = null;
+    router();
+  });
   document.getElementById('export').addEventListener('click', () => exportData(items));
   document.getElementById('import').addEventListener('change', importData);
   document.getElementById('wipe').addEventListener('click', async () => {
@@ -1225,6 +1244,21 @@ window.addEventListener('hashchange', () => {
   lastHash = location.hash;
   router();
 });
+
+// ---------- アプリとしてインストール ----------
+// ブラウザの「ホーム画面に追加」（ショートカット）だと、開くたびに新しいタブが増える。インストールすると専用の画面で開く。
+let installPrompt = null;
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  installPrompt = e;
+  if (parseRoute().name === 'settings' && !formDirty) router();
+});
+window.addEventListener('appinstalled', () => {
+  installPrompt = null;
+});
+function isStandalone() {
+  return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+}
 
 // ☁️ 同期：ほかの端末の変更を受け取ったら、入力中でなければ画面を描き直す
 initSync();
