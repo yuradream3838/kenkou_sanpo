@@ -3,7 +3,7 @@ import { CATEGORIES, GROUPS, DIFFICULTY, FEELINGS, getCategory, getFeeling, cate
 import { DEPTHS, depthOf, xpOf, summarize, FIRST_IN_CATEGORY_BONUS } from './progress.js';
 import { processPhoto, blobToDataURL, dataURLToBlob } from './image.js';
 import { readExif } from './exif.js';
-import { initSync, isConfigured } from './sync.js';
+import { initSync, isConfigured, getStatus as getSyncStatus } from './sync.js';
 import { renderSyncSection } from './sync-ui.js';
 import { createMap, categoryMarker, LAYERS, layerName } from './map.js';
 import { renderGo } from './go.js';
@@ -238,6 +238,7 @@ async function renderList(params) {
 
   const safetyDismissed = storageGet('safety-dismissed') === '1';
   const active = await getActiveTrip();
+  const syncState = isConfigured() ? getSyncStatus() : null;
   const activeGoal = active?.goal ? getCategory(active.goal) : null;
 
   main.innerHTML = `
@@ -252,6 +253,12 @@ async function renderList(params) {
       <button class="btn small" id="dismiss-safety">わかった</button>
     </div>`}
 
+    ${syncState?.error ? `
+    <a class="card notice sync-warn" href="#/settings">
+      <b>☁️ 同期できていません</b>
+      <span class="small">${esc(syncState.error)}</span>
+      <span class="small">設定で「今すぐ同期」や「🔍 つながらない原因を調べる」を試してください →</span>
+    </a>` : ''}
     ${active ? `
     <a class="card active-mini" href="#/go">
       <span class="at-label">🚩 いまのおでかけ <span class="status ${active.status}">${STATUS_LABEL[active.status]}</span></span>
@@ -351,7 +358,9 @@ async function renderDetail(id) {
   main.innerHTML = `
     <article class="detail">
       ${(() => {
-        const ps = photosOf(it);
+        const missing = photosOf(it).filter((ph) => !ph.photo).length;
+        const ps = photosOf(it).filter((ph) => ph.photo);
+        if (!ps.length) return missing ? `<p class="notice-inline">☁️ 写真 ${missing} 枚がまだ届いていません（次の同期で取り直します）</p>` : '';
         if (!ps.length) return '';
         if (ps.length === 1) return `<img class="photo" src="${blobUrl(ps[0].photo)}" alt="${esc(it.title)}">`;
         return `<div class="gallery" id="gallery">${ps.map((ph, i) => `<img class="photo" src="${blobUrl(ph.photo)}" alt="${esc(it.title)}（${i + 1}/${ps.length}）" loading="lazy">`).join('')}</div>
@@ -536,7 +545,7 @@ async function renderForm(id, presetCategory = null) {
       ? `<ul class="photo-grid">${state.photos
           .map(
             (ph, i) => `<li>
-              <img src="${blobUrl(ph.thumb || ph.photo)}" alt="写真 ${i + 1}">
+              ${ph.thumb || ph.photo ? `<img src="${blobUrl(ph.thumb || ph.photo)}" alt="写真 ${i + 1}">` : '<span class="ph-missing">☁️ まだ届いていない写真</span>'}
               ${i === 0 ? '<span class="cover-label">表紙</span>' : `<button type="button" class="ph-btn ph-cover" data-cover="${i}" aria-label="写真 ${i + 1} を表紙にする">★表紙に</button>`}
               <button type="button" class="ph-btn ph-del" data-del="${i}" aria-label="写真 ${i + 1} を外す">✕</button>
             </li>`
@@ -745,8 +754,8 @@ async function renderForm(id, presetCategory = null) {
       feelings: fd.getAll('feelings').filter((f) => getFeeling(f)),
       tripId: existing ? existing.tripId || null : activeTrip && fd.get('linkTrip') === 'on' ? activeTrip.id : null,
       photos: state.photos,
-      photo: state.photos[0]?.photo || null,
-      thumb: state.photos[0]?.thumb || null,
+      photo: state.photos.find((ph) => ph.photo)?.photo || null,
+      thumb: state.photos.find((ph) => ph.photo)?.thumb || null,
       createdAt: existing?.createdAt || now,
       updatedAt: now,
     };
@@ -1076,6 +1085,7 @@ async function exportData(items) {
   for (const it of items) {
     const photos = [];
     for (const ph of photosOf(it)) {
+      if (!ph.photo) continue; // まだ届いていない写真は書き出さない
       photos.push({ id: ph.id, photo: await blobToDataURL(ph.photo), thumb: ph.thumb ? await blobToDataURL(ph.thumb) : null });
     }
     // 表紙は photos[0] と同じなので photo/thumb は書き出さない（ファイルを小さくするため）

@@ -21,7 +21,15 @@ function timeText(iso) {
   return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+function statusInner(st, pending, esc) {
+  return `<p>最後に同期：<b>${esc(timeText(st.lastSyncAt))}</b>${st.running ? '（同期中…）' : ''}</p>
+        <p>送っていない変更：<b>${pending}</b> 件</p>
+        ${st.error ? `<p class="err-text">⚠ ${esc(st.error)}</p>` : ''}`;
+}
+
+let offPrev = null;
 export async function renderSyncSection(el, { esc, toast }) {
+  offPrev?.(); // 前に描いたときの見張りを外す
   const s = loadSettings();
   const configured = isConfigured(s);
   const st = getStatus();
@@ -53,11 +61,7 @@ export async function renderSyncSection(el, { esc, toast }) {
       </div>
     ` : ''}
     ${configured && s.initialPushed ? `
-      <div class="sync-status ${st.error ? 'err' : ''}">
-        <p>最後に同期：<b>${esc(timeText(st.lastSyncAt))}</b>${st.running ? '（同期中…）' : ''}</p>
-        <p>送っていない変更：<b>${pending}</b> 件</p>
-        ${st.error ? `<p class="err-text">⚠ ${esc(st.error)}</p>` : ''}
-      </div>
+      <div class="sync-status ${st.error ? 'err' : ''}">${statusInner(st, pending, esc)}</div>
       <div class="row">
         <button type="button" class="btn primary" id="sync-now">今すぐ同期</button>
         <label class="check"><input type="checkbox" id="sync-on" ${s.on ? 'checked' : ''}> 自動で同期する</label>
@@ -112,11 +116,15 @@ export async function renderSyncSection(el, { esc, toast }) {
   const rerender = () => renderSyncSection(el, { esc, toast });
   el.querySelectorAll('[data-copy]').forEach((b) => b.addEventListener('click', () => copy(b.dataset.copy, toast)));
 
-  const off = onStatus(() => {
+  // 同期の状態が変わったら、状態の欄だけ書き換える（開いている「詳しい設定」や調べた結果は消さない）
+  const off = onStatus(async (now) => {
     if (!el.isConnected) return off();
-    rerender();
-    off();
+    const box = el.querySelector('.sync-status');
+    if (!box) return;
+    box.className = 'sync-status' + (now.error ? ' err' : '');
+    box.innerHTML = statusInner(getStatus(), await pendingCount(), esc);
   });
+  offPrev = off;
 
   el.querySelector('#sync-setup')?.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -181,12 +189,12 @@ export async function renderSyncSection(el, { esc, toast }) {
         await markAllPending();
         saveSettings({ ...loadSettings(), initialPushed: true });
       }
-      const r = await syncNow();
-      toast(r ? `同期しました（送った ${r.sent} 件・受け取った ${r.got} 件）` : '同期しました');
+      const r = await syncNow({ auditPhotos: true });
+      toast(r ? `同期しました（送った ${r.sent} 件・受け取った ${r.got} 件${r.resent ? `・写真を送り直した ${r.resent} 枚` : ''}）` : '同期しました');
     } catch (err) {
       toast(err.message, 6000);
     }
-    rerender();
+    // 状態の欄は見張りが書き換えるので、画面全体は描き直さない
   });
 
   el.querySelector('#sync-on')?.addEventListener('change', (e) => {

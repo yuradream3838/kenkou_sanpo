@@ -190,7 +190,10 @@ async function api(a, { params = {}, method = 'GET', json, body, blob = false } 
       write: 'サーバに保存できませんでした（ConoHa のフォルダの書き込み権限・空き容量を確認）',
       mkdir: 'サーバに保存用のフォルダを作れませんでした（ConoHa のフォルダの書き込み権限を確認）',
     }[code];
-    throw new Error(msg || `サーバのエラー（${res.status}${code ? ' ' + code : ''}）`);
+    const err = new Error(msg || `サーバのエラー（${res.status}${code ? ' ' + code : ''}）`);
+    err.status = res.status;
+    err.code = code;
+    throw err;
   }
   return blob ? res.blob() : res.json();
 }
@@ -241,6 +244,29 @@ export async function diagnoseDetail() {
       body: packed.body,
     })
   );
+  // この端末とサーバの記録の数を比べる
+  try {
+    const [items, trips] = await Promise.all([db.getAll(), db.getTrips()]);
+    const noPhoto = items.filter((it) => (it.photos || []).some((p) => !p.photo)).length;
+    add('この端末', `発見 ${items.length} 件（写真が届いていない ${noPhoto} 件）・おでかけ ${trips.length} 件`);
+    add('送っていない変更', `${await pendingCount()} 件`);
+    add('最後に受け取った番号', String((await db.metaGet('lastRev')) || 0));
+    const st = getStatus();
+    add('最後の同期', st.lastSyncAt || 'まだ');
+    add('最後のエラー', st.error || 'なし');
+  } catch (e) {
+    add('この端末', '数えられませんでした: ' + e.message);
+  }
+  try {
+    const res = await api('changes', { params: { since: 0 } });
+    const live = res.items.filter((r) => !r.deleted);
+    add('サーバ', `発見 ${live.filter((r) => r.kind === 'd').length} 件・おでかけ ${live.filter((r) => r.kind === 't').length} 件（消した印 ${res.items.length - live.length} 件）・番号 ${res.rev}`);
+    const devices = {};
+    for (const r of res.items) devices[r.device || '?'] = (devices[r.device || '?'] || 0) + 1;
+    add('サーバの記録を送った端末', Object.entries(devices).map(([k, v]) => `${k} ${v}件`).join('・') || 'なし');
+  } catch (e) {
+    add('サーバ', '数えられませんでした: ' + e.message);
+  }
   return lines.join('\n');
 }
 
@@ -393,8 +419,44 @@ async function push() {
 }
 
 // ---------- 受け取る ----------
+// 写真がまだサーバに無い（送った端末で写真だけ届いていない）ときは null を返す。
+// 受け取りを止めず、その写真だけ「まだ届いていない」にして、次の同期で取り直す。
 async function fetchPhoto(id, size) {
-  return api('photo', { params: { id, size }, blob: true });
+  try {
+    return await api('photo', { params: { id, size }, blob: true });
+  } catch (e) {
+    if (e.status === 404) return null;
+    throw e;
+  }
+}
+
+// 「まだ届いていない」写真を取り直す
+async function refetchMissingPhotos() {
+  let fixed = 0;
+  for (const it of await db.getAll()) {
+    const ps = Array.isArray(it.photos) ? it.photos : [];
+    if (!ps.some((p) => !p.photo)) continue;
+    let changed = false;
+    const next = [];
+    for (const p of ps) {
+      if (p.photo) {
+        next.push(p);
+        continue;
+      }
+      const photo = await fetchPhoto(p.id, 'photo');
+      const thumb = photo ? (await fetchPhoto(p.id, 'thumb')) || photo : null;
+      if (photo) {
+        changed = true;
+        fixed++;
+      }
+      next.push({ ...p, photo, thumb });
+    }
+    if (changed) {
+      const first = next.find((p) => p.photo);
+      await db.put({ ...it, photos: next, photo: first?.photo || null, thumb: first?.thumb || null }, { fromSync: true });
+    }
+  }
+  return fixed;
 }
 
 async function applyRemote(rec) {
@@ -405,16 +467,21 @@ async function applyRemote(rec) {
     const have = new Map(local ? photosOf(local).map((p) => [p.id, p]) : []);
     const photos = [];
     for (const pid of d.photos || []) {
-      if (have.has(pid)) photos.push(have.get(pid));
-      else photos.push({ id: pid, photo: await fetchPhoto(pid, 'photo'), thumb: await fetchPhoto(pid, 'thumb') });
+      if (have.get(pid)?.photo) photos.push(have.get(pid));
+      else {
+        const photo = await fetchPhoto(pid, 'photo');
+        const thumb = photo ? (await fetchPhoto(pid, 'thumb')) || photo : null;
+        photos.push({ id: pid, photo, thumb });
+      }
     }
     const item = {};
     for (const k of DISCOVERY_FIELDS) if (d[k] !== undefined) item[k] = d[k];
     item.id = rec.id;
     item.updatedAt = rec.updatedAt;
     item.photos = photos;
-    item.photo = photos[0]?.photo || null;
-    item.thumb = photos[0]?.thumb || null;
+    const cover = photos.find((p) => p.photo);
+    item.photo = cover?.photo || null;
+    item.thumb = cover?.thumb || null;
     return db.put(item, { fromSync: true });
   }
   if (rec.kind === 't') {
@@ -441,34 +508,68 @@ async function pull() {
     if (pending[key]) await withPending((p) => { if (p[key] === pending[key]) delete p[key]; });
   }
   await db.metaSet('lastRev', res.rev);
-  return applied;
+  const fixed = await refetchMissingPhotos();
+  return applied + fixed;
+}
+
+// この端末にある写真が全部サーバにあるか、1日に1回たしかめて、無いものを送り直す
+// （記録だけ届いて写真が届いていない状態を直す）
+const AUDIT_MS = 24 * 60 * 60 * 1000;
+async function auditPhotos(force = false) {
+  const last = (await db.metaGet('photoAuditAt')) || 0;
+  if (!force && Date.now() - last < AUDIT_MS) return 0;
+  const map = new Map();
+  for (const it of await db.getAll()) for (const p of photosOf(it)) if (p.photo && /^[0-9A-Za-z_-]{1,64}$/.test(p.id)) map.set(p.id, p);
+  let sent = 0;
+  const ids = [...map.keys()];
+  for (let i = 0; i < ids.length; i += 1000) {
+    const { missing } = await api('pmissing', { method: 'POST', json: { ids: ids.slice(i, i + 1000) } });
+    for (const id of missing) {
+      const p = map.get(id);
+      await api('pput', { method: 'POST', params: { id, size: 'photo' }, body: await toJpeg(p.photo) });
+      await api('pput', { method: 'POST', params: { id, size: 'thumb' }, body: await toJpeg(p.thumb || p.photo) });
+      sent++;
+    }
+  }
+  await db.metaSet('photoAuditAt', Date.now());
+  return sent;
 }
 
 // ---------- まとめて同期 ----------
 let running = null;
-let again = false;
-export async function syncNow() {
+let againOpts = null; // 同期中にまた頼まれたら、終わってからもう一度（頼まれた内容をまとめて）
+let againWaiters = [];
+export async function syncNow(opts = {}) {
   if (!isConfigured()) return null;
   if (running) {
-    again = true;
-    return running;
+    againOpts = { ...(againOpts || {}), ...opts, auditPhotos: !!(againOpts?.auditPhotos || opts.auditPhotos) };
+    return new Promise((resolve, reject) => againWaiters.push({ resolve, reject }));
   }
   running = (async () => {
     setStatus({ running: true });
     try {
       const sent = await push();
+      const resent = await auditPhotos(opts.auditPhotos);
       const got = await pull();
       setStatus({ running: false, error: null, lastSyncAt: new Date().toISOString(), pending: await pendingCount() });
       if (got) window.dispatchEvent(new CustomEvent('sync:applied', { detail: { count: got } }));
-      return { sent, got };
+      return { sent, got, resent };
     } catch (e) {
       setStatus({ running: false, error: e.message, pending: await pendingCount() });
       throw e;
     } finally {
       running = null;
-      if (again) {
-        again = false;
-        setTimeout(() => syncNow().catch(() => {}), 500);
+      if (againOpts) {
+        const o = againOpts;
+        const waiters = againWaiters;
+        againOpts = null;
+        againWaiters = [];
+        setTimeout(() => {
+          syncNow(o).then(
+            (r) => waiters.forEach((w) => w.resolve(r)),
+            (e) => waiters.forEach((w) => w.reject(e))
+          );
+        }, 300);
       }
     }
   })();
