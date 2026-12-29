@@ -497,6 +497,16 @@ async function applyRemote(rec) {
 async function pull() {
   const since = (await db.metaGet('lastRev')) || 0;
   const res = await api('changes', { params: { since } });
+  // サーバがバックアップなどで巻き戻ったかを見る：
+  //  - サーバの番号がこの端末の覚えている番号より小さい
+  //  - 覚えている番号の変更に付いていた印（token）が、今のサーバでは違う（巻き戻ったあと番号が増えて追い越していても分かる）
+  // このままだと、消えた記録を送り直さず、これからの変更も受け取れないので、全部を突き合わせる。
+  const sinceToken = await db.metaGet('lastRevToken');
+  const tokenChanged = since > 0 && typeof sinceToken === 'string' && sinceToken !== '' && typeof res.sinceToken === 'string' && res.sinceToken !== sinceToken;
+  if (res.rev < since || tokenChanged) {
+    serverRewound = true;
+    return 0;
+  }
   const pending = (await db.metaGet('pending')) || {};
   let applied = 0;
   for (const rec of res.items) {
@@ -508,8 +518,56 @@ async function pull() {
     if (pending[key]) await withPending((p) => { if (p[key] === pending[key]) delete p[key]; });
   }
   await db.metaSet('lastRev', res.rev);
+  if (typeof res.revToken === 'string') await db.metaSet('lastRevToken', res.revToken);
   const fixed = await refetchMissingPhotos();
   return applied + fixed;
+}
+
+// ---------- 突き合わせ ----------
+// サーバの全記録とこの端末の全記録を比べて、食い違いを直す（1日1回・「今すぐ同期」では毎回・サーバが巻き戻ったとき）。
+//  - この端末にしかない記録／この端末のほうが新しい記録 → 送る予定に入れる
+//  - サーバにしかない記録／サーバのほうが新しい記録 → この端末に入れる
+// サーバがバックアップから戻されたり、送ったはずの記録が消えていたりしても、ここで元どおりになる。
+let serverRewound = false;
+const RECONCILE_MS = 24 * 60 * 60 * 1000;
+async function reconcile(force = false) {
+  const last = (await db.metaGet('reconcileAt')) || 0;
+  if (!force && Date.now() - last < RECONCILE_MS) return { toSend: 0, got: 0 };
+  const res = await api('changes', { params: { since: 0 } });
+  const server = new Map(res.items.map((r) => [r.kind + ':' + r.id, r]));
+  const [items, trips] = await Promise.all([db.getAll(), db.getTrips()]);
+  const local = new Map([...items.map((x) => ['d:' + x.id, x]), ...trips.map((x) => ['t:' + x.id, x])]);
+  const pending = (await db.metaGet('pending')) || {};
+  const now = new Date().toISOString();
+  let got = 0;
+  // サーバ → この端末
+  for (const [key, rec] of server) {
+    if (pending[key]) continue; // この端末で変えて、まだ送っていないものは送るほうを優先
+    const mine = local.get(key);
+    if (!mine) {
+      if (rec.deleted) continue;
+    } else if (!(String(rec.updatedAt) > String(mine.updatedAt || ''))) continue;
+    await applyRemote(rec);
+    got++;
+  }
+  // この端末 → サーバ
+  let toSend = 0;
+  await withPending((p) => {
+    for (const [key, mine] of local) {
+      const rec = server.get(key);
+      const mineAt = isIso(mine.updatedAt) ? mine.updatedAt : now;
+      if (!rec || String(mineAt) > String(rec.updatedAt)) {
+        if (!p[key]) {
+          p[key] = mineAt;
+          toSend++;
+        }
+      }
+    }
+  });
+  await db.metaSet('lastRev', res.rev);
+  if (typeof res.revToken === 'string') await db.metaSet('lastRevToken', res.revToken);
+  await db.metaSet('reconcileAt', Date.now());
+  return { toSend, got };
 }
 
 // この端末にある写真が全部サーバにあるか、1日に1回たしかめて、無いものを送り直す
@@ -548,9 +606,15 @@ export async function syncNow(opts = {}) {
   running = (async () => {
     setStatus({ running: true });
     try {
-      const sent = await push();
-      const resent = await auditPhotos(opts.auditPhotos);
-      const got = await pull();
+      let sent = await push();
+      let got = await pull();
+      // 突き合わせ（1日1回。「今すぐ同期」とサーバが巻き戻ったときは必ず）
+      const rewound = serverRewound;
+      serverRewound = false;
+      const r = await reconcile(rewound || !!opts.auditPhotos);
+      got += r.got;
+      if (r.toSend) sent += await push();
+      const resent = await auditPhotos(rewound || !!opts.auditPhotos);
       setStatus({ running: false, error: null, lastSyncAt: new Date().toISOString(), pending: await pendingCount() });
       if (got) window.dispatchEvent(new CustomEvent('sync:applied', { detail: { count: got } }));
       return { sent, got, resent };

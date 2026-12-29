@@ -67,32 +67,41 @@ if ($a === 'meta') {
 }
 
 // 変わった記録を返す
+// 変更の記録（changes.log）の各行には、書いたときのでたらめな印（token）が付く。
+// アプリは「最後に受け取った番号」とその印を覚えていて、印が違えば、サーバがバックアップなどで巻き戻ったと分かる
+// （巻き戻ったあとに番号が元より大きくなっていても見分けられる）。
 if ($a === 'changes') {
   if ($method !== 'GET') out(405, ['error' => 'method']);
   $since = (int)($_GET['since'] ?? 0);
   $rev = currentRev();
   $items = [];
-  if ($since <= 0) {
-    foreach (SANPO_KINDS as $k) foreach (allRecords($k) as $r) $items[] = $r;
-  } else {
-    $seen = [];
-    $log = dataDir() . '/changes.log';
-    $fh = file_exists($log) ? @fopen($log, 'r') : false;
-    if ($fh) {
-      while (($line = fgets($fh)) !== false) {
-        $p = explode("\t", rtrim($line, "\n"));
-        if (count($p) !== 3 || (int)$p[0] <= $since) continue;
-        $seen[$p[1] . ':' . $p[2]] = [$p[1], $p[2]];
-      }
-      fclose($fh);
+  $seen = [];
+  $sinceToken = null;
+  $revToken = '';
+  $log = dataDir() . '/changes.log';
+  $fh = file_exists($log) ? @fopen($log, 'r') : false;
+  if ($fh) {
+    while (($line = fgets($fh)) !== false) {
+      $p = explode("\t", rtrim($line, "\n"));
+      if (count($p) < 3) continue;
+      $r = (int)$p[0];
+      $tok = $p[3] ?? '';
+      if ($r === $since) $sinceToken = $tok;
+      if ($r === $rev) $revToken = $tok;
+      if ($since > 0 && $r > $since) $seen[$p[1] . ':' . $p[2]] = [$p[1], $p[2]];
     }
+    fclose($fh);
+  }
+  if ($since <= 0) {
+    foreach (SANPO_KINDS as $k) foreach (allRecords($k) as $rec) $items[] = $rec;
+  } else {
     foreach ($seen as [$k, $id]) {
       if (!in_array($k, SANPO_KINDS, true) || safeId($id) === null) continue;
-      $r = readRecord($k, $id);
-      if ($r) $items[] = $r;
+      $rec = readRecord($k, $id);
+      if ($rec) $items[] = $rec;
     }
   }
-  out(200, ['rev' => $rev, 'items' => $items]);
+  out(200, ['rev' => $rev, 'revToken' => $revToken, 'sinceToken' => $sinceToken ?? '', 'items' => $items]);
 }
 
 // 記録を預ける（新しいほうを残す）
@@ -139,7 +148,7 @@ if ($a === 'put') {
       flock($lock, LOCK_UN);
       out(500, ['error' => 'write']);
     }
-    $logLines .= $rev . "\t" . $kind . "\t" . $id . "\n";
+    $logLines .= $rev . "\t" . $kind . "\t" . $id . "\t" . bin2hex(random_bytes(6)) . "\n";
     $accepted[] = $key;
   }
   if ($logLines !== '') {
